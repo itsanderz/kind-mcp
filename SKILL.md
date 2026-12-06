@@ -19,11 +19,11 @@ Plain-text protocol interface for any LLM or coding agent working with Kindelia 
 
 ## Machine-Readable Discovery (`llms.txt`)
 
-- `https://kindelia.wiki/llms.txt` — Protocol overview, creator lineage, NanoBend syntax, conformance vectors
-- `https://kindeliascan.com/llms.txt` — Block explorer, decoded `Send` transfers, historical address indexer
-- `https://api.kiscan.xyz/llms.txt` — Public read-only JSON RPC schema
-- `https://kindeliapool.com/llms.txt` — PPLNS pool API and 60-byte UDP miner protocol
-- `https://minekindelia.com/llms.txt` — Prebuilt CPU/CUDA/Metal binary releases and yield formulas
+- `https://kindelia.wiki/llms.txt`: Protocol overview, creator lineage, NanoBend syntax, conformance vectors
+- `https://kindeliascan.com/llms.txt`: Block explorer, decoded `Send` transfers, historical address indexer
+- `https://api.kiscan.xyz/llms.txt`: Public read-only JSON RPC schema
+- `https://kindeliapool.com/llms.txt`: PPLNS pool API and 60-byte UDP miner protocol
+- `https://minekindelia.com/llms.txt`: Prebuilt CPU/CUDA/Metal binary releases and yield formulas
 
 ## Direct HTTP / CLI Inspection (No SDK Required)
 
