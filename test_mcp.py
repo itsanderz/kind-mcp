@@ -32,6 +32,13 @@ class MockHandler(BaseHTTPRequestHandler):
             "/api/stats": {"pool_name": "Kind Pool", "node_online": True, "height": 317},
             "/api/miner/" + "11" * 32: {"miner": {"addr": "11" * 32, "paid_units": 5000000}},
             "/vectors.json": {"total_supply_units": 1342176743129088, "wots_constant_sum": 4080},
+            "/quorum": {"total": 3, "online": 3, "agreed": 3, "consensus": True, "nodes": []},
+            "/entry/" + "22" * 32: {"addr": "22" * 32, "coin": 1000000, "kind": "contract"},
+            "/history/" + "22" * 32: {"addr": "22" * 32, "txs": [], "received": [], "calls": [{"hash": "dd" * 32, "amount": 0}], "mined_blocks": []},
+            "/tx/" + "dd" * 32: {
+                "hash": "dd" * 32, "from": "cc" * 32, "fees": 1000, "why": "",
+                "body": "+(0x1, +(0x0101010101010101, +(0x0202020202020202, +(0x0303030303030303, +(0x0404040404040404, -$)))))",
+            },
         }
         if self.path in routes:
             body = json.dumps(routes[self.path]).encode("utf-8")
@@ -70,16 +77,20 @@ class TestKindMcp(unittest.TestCase):
                 {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "kindelia_entry", "arguments": {"address": "not-hex"}}},
                 {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "kindelia_block", "arguments": {"id": "../work"}}},
                 {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "kindelia_vectors", "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "kindelia_quorum", "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "kindelia_swap_watch", "arguments": {"contract": "22" * 32}}},
+                {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "kindelia_swap_verify", "arguments": {"kindelia_tip": 100, "kindelia_deadline": 5000, "evm_now": 1000, "evm_deadline": 2000}}},
+                {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "kindelia_swap_verify", "arguments": {"kindelia_tip": 100, "kindelia_deadline": 5000, "evm_now": 1000, "evm_deadline": 2000, "min_margin_sec": 0}}},
             ]
             payload = "".join(json.dumps(r) + "\n" for r in reqs).encode("utf-8")
             out, err = proc.communicate(payload, timeout=5)
             self.assertEqual(proc.returncode, 0, err.decode("utf-8", errors="replace"))
             resps = [json.loads(line) for line in out.decode("utf-8").splitlines() if line.strip()]
-            self.assertEqual(len(resps), 6)
+            self.assertEqual(len(resps), 10)
             # 1: initialize
             self.assertEqual(resps[0]["result"]["serverInfo"]["name"], "kind-mcp")
-            # 2: tools/list has all 10 tools
-            self.assertEqual(len(resps[1]["result"]["tools"]), 10)
+            # 2: tools/list has all 13 tools
+            self.assertEqual(len(resps[1]["result"]["tools"]), 13)
             # 3: tx decodes NanoBend Send tuple cleanly
             tx_data = json.loads(resps[2]["result"]["content"][0]["text"])
             self.assertEqual(tx_data["decoded_sends"][0]["recipient"], "11" * 32)
@@ -90,6 +101,17 @@ class TestKindMcp(unittest.TestCase):
             # 6: vectors
             vec = json.loads(resps[5]["result"]["content"][0]["text"])
             self.assertEqual(vec["total_supply_units"], 1342176743129088)
+            # 7: quorum
+            q = json.loads(resps[6]["result"]["content"][0]["text"])
+            self.assertTrue(q["consensus"])
+            # 8: swap_watch extracts hex preimage from zero-value call
+            sw = json.loads(resps[7]["result"]["content"][0]["text"])
+            self.assertIsNotNone(sw["revealed_preimage"])
+            self.assertEqual(sw["revealed_preimage"]["tx_hash"], "dd" * 32)
+            # 9: swap_verify passes safe margin; 10: rejects margin < 1800s
+            sv = json.loads(resps[8]["result"]["content"][0]["text"])
+            self.assertTrue(sv["safe"])
+            self.assertTrue(resps[9]["result"]["isError"])
         finally:
             if proc.poll() is None:
                 proc.kill()

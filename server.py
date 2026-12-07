@@ -10,6 +10,7 @@ Python 3.8+ standard library only.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -23,7 +24,12 @@ UINT_RE = re.compile(r"^[0-9]{1,18}$")
 SEND_RE = re.compile(
     r"(?:\+\+-|Send)\(\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)\s*,\s*(\d+)"
 )
-SERVER_INFO = {"name": "kind-mcp", "version": "0.1.0"}
+_U64_LIT = r"(?:0x[0-9a-fA-F]{1,16}|\d+)"
+CLAIM_RE = re.compile(
+    rf"\+\(\s*(?:1|0x0*1)\s*,\s*\+\(\s*({_U64_LIT})\s*,\s*\+\(\s*({_U64_LIT})\s*,\s*\+\(\s*({_U64_LIT})\s*,\s*\+\(\s*({_U64_LIT})\s*,\s*-\$\s*\)\s*\)\s*\)\s*\)\s*\)"
+)
+MIN_SWAP_MARGIN_SEC = 1800
+SERVER_INFO = {"name": "kind-mcp", "version": "0.2.0"}
 PROTO_VERSION = "2024-11-05"
 
 
@@ -152,6 +158,41 @@ TOOLS = [
         "description": "Read machine-generated SPEC.md §2, §4, §9 conformance vectors (SHA3-256 PoW, diff_at, emission cap, WOTS sum).",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
+    {
+        "name": "kindelia_quorum",
+        "description": "Read multi-node quorum tip-hash agreement from the configured explorer/indexer RPC.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "kindelia_swap_watch",
+        "description": "Watch a Kindelia SHA3-256 HTLC contract (entry + history calls/txs) and extract any revealed 32-byte preimage.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "contract": {"type": "string", "description": "64-hex HTLC contract address"},
+                "lock_hash": {"type": "string", "description": "Optional expected 64-hex SHA3-256 lock hash"},
+            },
+            "required": ["contract"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "kindelia_swap_verify",
+        "description": "Verify asymmetric Ki <-> EVM HTLC timelock safety margin (enforces mandatory >= 1,800s floor).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kindelia_tip": {"type": "integer", "minimum": 0},
+                "kindelia_deadline": {"type": "integer", "minimum": 0},
+                "evm_now": {"type": "integer", "minimum": 0},
+                "evm_deadline": {"type": "integer", "minimum": 0},
+                "maker_chain": {"type": "string", "enum": ["kindelia", "evm"], "default": "kindelia"},
+                "min_margin_sec": {"type": "integer", "minimum": 1800, "default": 1800},
+            },
+            "required": ["kindelia_tip", "kindelia_deadline", "evm_now", "evm_deadline"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -173,7 +214,15 @@ def call_tool(name: str, args: dict, cfg: dict):
         tx = fetch_json(f"{rpc}/tx/{txh}")
         if isinstance(tx, dict) and tx.get("body"):
             tx = dict(tx)
-            tx["decoded_sends"] = decode_sends(tx["body"])
+            raw_why = tx.get("why")
+            if isinstance(raw_why, str) and raw_why != "":
+                tx["decoded_sends"] = []
+                tx["decoded_sends_inferred"] = True
+                tx["decoded_sends_receipt"] = "failed"
+            else:
+                tx["decoded_sends"] = decode_sends(tx["body"])
+                tx["decoded_sends_inferred"] = True
+                tx["decoded_sends_receipt"] = "ok" if raw_why == "" else "unknown"
         return tx
     if name == "kindelia_entry":
         addr = req_hex64(args, "address")
@@ -194,6 +243,67 @@ def call_tool(name: str, args: dict, cfg: dict):
         return fetch_json(f"{pool}/api/miner/{addr}")
     if name == "kindelia_vectors":
         return fetch_json(f"{wiki}/vectors.json")
+    if name == "kindelia_quorum":
+        return fetch_json(f"{rpc}/quorum")
+    if name == "kindelia_swap_watch":
+        addr = req_hex64(args, "contract")
+        exp = str(args.get("lock_hash", "")).strip().lower().removeprefix("0x")
+        if exp and not HEX64_RE.match(exp):
+            raise ValueError("'lock_hash' must be 64 hex chars when provided")
+        entry = fetch_json(f"{rpc}/entry/{addr}")
+        hist = fetch_json(f"{rpc}/history/{addr}")
+        revealed = None
+        seen = set()
+        for row in (hist.get("calls") or []) + (hist.get("received") or []) + (hist.get("txs") or []):
+            txh = str(row.get("hash", "")).lower()
+            if not txh or txh in seen or not HEX64_RE.match(txh):
+                continue
+            seen.add(txh)
+            tx = fetch_json(f"{rpc}/tx/{txh}")
+            body = str(tx.get("body", ""))
+            for m in CLAIM_RE.finditer(body):
+                try:
+                    ws = [int(m.group(i), 0) for i in range(1, 5)]
+                    if max(ws) > 0xFFFFFFFFFFFFFFFF:
+                        continue
+                    pre = struct.pack("<4Q", *ws).hex()
+                except ValueError:
+                    continue
+                dig = hashlib.sha3_256(bytes.fromhex(pre)).hexdigest()
+                if not exp or dig == exp:
+                    revealed = {"preimage_hex": pre, "evm_preimage": "0x" + pre, "lock_hash_hex": dig, "tx_hash": txh}
+                    break
+            if revealed:
+                break
+        return {
+            "contract": addr,
+            "kind": entry.get("kind"),
+            "balance_units": entry.get("coin", 0),
+            "revealed_preimage": revealed,
+        }
+    if name == "kindelia_swap_verify":
+        min_m = req_uint(args, "min_margin_sec", MIN_SWAP_MARGIN_SEC)
+        if min_m < MIN_SWAP_MARGIN_SEC:
+            raise ValueError(f"min_margin_sec={min_m}s is below mandatory floor {MIN_SWAP_MARGIN_SEC}s")
+        ki_rem = req_uint(args, "kindelia_deadline") - req_uint(args, "kindelia_tip")
+        evm_rem = req_uint(args, "evm_deadline") - req_uint(args, "evm_now")
+        if ki_rem <= 0:
+            raise ValueError(f"Kindelia HTLC already expired (remaining={ki_rem} blocks)")
+        if evm_rem <= 0:
+            raise ValueError(f"EVM HTLC already expired (remaining={evm_rem}s)")
+        maker = str(args.get("maker_chain", "kindelia"))
+        if maker not in ("kindelia", "evm"):
+            raise ValueError("maker_chain must be 'kindelia' or 'evm'")
+        margin = (ki_rem - evm_rem) if maker == "kindelia" else (evm_rem - ki_rem)
+        if margin < min_m:
+            raise ValueError(f"unsafe timelock margin: {margin}s < required {min_m}s")
+        return {
+            "safe": True,
+            "maker_chain": maker,
+            "kindelia_remaining_blocks": ki_rem,
+            "evm_remaining_sec": evm_rem,
+            "safety_margin_sec": margin,
+        }
     raise ValueError(f"Unknown tool: {name}")
 
 
